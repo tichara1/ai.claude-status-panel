@@ -8,6 +8,7 @@ type On = Parameters<TestBody>[1];
 
 const props = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 30,
   bodyColumns: 120,
@@ -17,7 +18,7 @@ const props = {
 
 const breakdown = {
   model: "Opus 5.5",
-  memoryFiles: [{ path: "D:/x/CLAUDE.md", type: "Project", tokens: 2000 }],
+  memoryFiles: [{ path: "/x/CLAUDE.md", type: "Project", tokens: 2000 }],
   mcpTools: [],
   skills: {
     totalSkills: 1,
@@ -74,7 +75,7 @@ async function mountBand(
         },
       }) as never,
   );
-  on("session.cwd", async () => ({ value: "D:/x" }));
+  on("session.cwd", async () => ({ value: "/x" }));
   on("session.authorize", async () => ({
     value: usage === undefined ? null : { handle: "h", kind: "bearer" },
   }));
@@ -96,7 +97,7 @@ async function mountBand(
       ({
         value:
           agentMd !== undefined &&
-          e.path.replaceAll("\\", "/") === "D:/x/.claude/agents"
+          e.path.replaceAll("\\", "/") === "/x/.claude/agents"
             ? [
                 {
                   name: "reviewer.md",
@@ -116,8 +117,8 @@ async function mountBand(
   on("store.get", async () => ({ value: undefined }));
   on("store.set", async () => ({ value: undefined }));
   on("clock.every", async () => ({ value: undefined }));
-  on("session.start", async () => ({ cwd: "D:/x" }));
-  await $.session.start({ cwd: "D:/x" } as never);
+  on("session.start", async () => ({ cwd: "/x" }));
+  await $.session.start({ cwd: "/x" } as never);
 
   return $.ui.mount({
     plugin: "status-panel",
@@ -223,7 +224,7 @@ test("pressing a file in the CLAUDE.md pane shows its text and opens nothing", a
   runs.length = 0;
   const before = await pane.find({ text: /Always write tests first/ });
 
-  await pane.press({ key: "m:D:/x/CLAUDE.md" });
+  await pane.press({ key: "m:/x/CLAUDE.md" });
 
   expect(ui).toBeDefined();
   expect(before).toBeUndefined();
@@ -454,6 +455,33 @@ test("clear drops the finished subagents and keeps the running ones", async ($, 
   expect(await pane.find({ text: /Σ subagents 2 spawned/ })).toBeDefined();
 });
 
+test("/clear starts the session pane's subagents from nothing", async ($, on) => {
+  on("agent.spawn", async () => ({ model: "haiku", agentId: "a1" }));
+  on("session.end", async () => ({ sessionId: "s1" }));
+  await mountBand($, on);
+  await $.agent.spawn({
+    prompt: "Before the clear",
+    description: "Before the clear",
+    subagentType: "Explore",
+  } as never);
+  await $.session.end({ reason: "clear", sessionId: "s1" } as never);
+  const pane = await $.ui.mount({
+    plugin: "status-panel",
+    surface: "terminal",
+    component: "Pane",
+    requestId: "session",
+    props: {
+      title: "Session",
+      isFocused: false,
+      bodyColumns: 96,
+      placement: "dock",
+      scroll: { offset: 0, bodyRows: 30 },
+    },
+  } as never);
+
+  expect(await pane.find({ text: /Before the clear/ })).toBeUndefined();
+});
+
 test("pressing MCP opens the MCP & skills pane", async ($, on) => {
   const opened: string[] = [];
   on("ui.panes", async () => ({ value: [] }) as never);
@@ -511,7 +539,7 @@ test("pressing a skill's switch writes it off to the project's local settings", 
 
   expect(writes).toEqual([
     {
-      path: "D:/x/.claude/settings.local.json",
+      path: "/x/.claude/settings.local.json",
       text: '{\n  "skillOverrides": {\n    "deploy": "off"\n  }\n}\n',
     },
   ]);

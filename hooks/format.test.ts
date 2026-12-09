@@ -13,6 +13,7 @@ import {
   noLink,
   stepCost,
   stepCostParts,
+  ttlFromUsage,
   addCostParts,
   monthKey,
   missReason,
@@ -323,6 +324,12 @@ test("moneyLine on Enterprise prefers the account's figures once reported", () =
   expect([line.spent, line.limit]).toEqual([3, 250]);
 });
 
+test("moneyLine on Enterprise with the account's spend switched off keeps the local estimate against the budget", () => {
+  const line = moneyLine(enterprise, { ...spend, isEnabled: false }, 42, 250);
+
+  expect([line.spent, line.limit, line.currency]).toEqual([42, 250, null]);
+});
+
 test("thinBar splits filled and empty cells and caps at the width", () => {
   expect(thinBar(40, 5)).toEqual({ filled: "━━", empty: "───" });
   expect(thinBar(150, 3)).toEqual({ filled: "━━━", empty: "" });
@@ -344,6 +351,36 @@ test("stepCostParts splits a request by token kind and addCostParts sums it", ()
   const zero = { input: 0, output: 0, read: 0, write: 0 };
   expect(addCostParts(zero, parts)).toEqual(parts);
   expect(addCostParts(zero, null)).toEqual(zero);
+});
+
+test("stepCostParts prices 5 min and 1 h cache writes apart when the split is reported", () => {
+  const u = {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 2_000_000,
+    ephemeral_5m_input_tokens: 1_000_000,
+    ephemeral_1h_input_tokens: 1_000_000,
+  };
+
+  // 1 MTok × 4 × 1.25 + 1 MTok × 4 × 2, whatever the configured TTL.
+  expect(stepCostParts("claude-opus-5-5", u, 5)?.write).toBe(13);
+});
+
+test("ttlFromUsage reads the TTL from the cache writes, else keeps the previous one", () => {
+  const u = {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 10,
+  };
+
+  expect([
+    ttlFromUsage({ ...u, ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 10 }, 5),
+    ttlFromUsage({ ...u, ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 0 }, 60),
+    ttlFromUsage({ ...u, ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, 5),
+    ttlFromUsage(u, 60),
+  ]).toEqual([60, 5, 5, 60]);
 });
 
 test("shortModel drops the claude- prefix", () => {

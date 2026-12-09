@@ -130,6 +130,8 @@ declare module "claude-code" {
       tally: Tally;
       cacheAt: number;
       now: number;
+      /** `now` to the minute, for what shows only minutes. */
+      minute: number;
       miss: Miss;
       repo: Repo;
       mem: MemFile[];
