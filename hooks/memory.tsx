@@ -89,7 +89,7 @@ const OPEN = 7;
 export function renderMemory(el: ElementTable, p: MemoryProps) {
   const { Box, Button, Markdown, Text } = el;
   const width = Math.max(40, p.columns - 2);
-  const nameWidth = width - SCOPE - LINES - TOKENS - MODIFIED - OPEN;
+  const nameWidth = Math.max(8, width - SCOPE - LINES - TOKENS - MODIFIED - OPEN);
   const ordered = sortByLoadOrder(p.files);
   const importsByPath = Object.fromEntries(
     Object.entries(p.details).map(([path, d]) => [path, d.imports]),
@@ -211,7 +211,7 @@ export function renderMemory(el: ElementTable, p: MemoryProps) {
   // Hooks: event, matcher, command, scope; the command takes what the others leave.
   const EVENT = 18;
   const MATCHER = 14;
-  const commandWidth = width - EVENT - MATCHER - SCOPE - OPEN;
+  const commandWidth = Math.max(8, width - EVENT - MATCHER - SCOPE - OPEN);
   const hookTable = (
     <Box flexDirection="column">
       {heading("HOOKS", p.hooks.length)}

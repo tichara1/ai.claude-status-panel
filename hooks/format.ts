@@ -254,11 +254,16 @@ export type StepUsage = {
   output_tokens: number;
   cache_read_input_tokens: number;
   cache_creation_input_tokens: number;
+  /** The cache writes by lifetime; absent where the API named none. */
+  ephemeral_5m_input_tokens?: number;
+  ephemeral_1h_input_tokens?: number;
 };
 
 /**
  * Estimated cost of one request by token kind; `null` for a model not in the price list.
- * A cache write costs 1.25× input at a 5 min TTL and 2× at a 1 h TTL.
+ * A cache write costs 1.25× input at a 5 min TTL and 2× at a 1 h TTL. With the writes split
+ * by lifetime each part gets its own price (the unnamed rest as five minutes, as `/cost` does);
+ * without the split all of it is priced at `ttlMinutes`.
  */
 export const stepCostParts = (
   model: string,
@@ -268,15 +273,30 @@ export const stepCostParts = (
   const id = model.replace(/\[.*\]$/, "");
   const price = PRICES.find(([prefix]) => id.startsWith(prefix))?.[1];
   if (price === undefined) return null;
-  const write = price.input * (ttlMinutes >= 60 ? 2 : 1.25);
+  const hour = u.ephemeral_1h_input_tokens;
+  const writeTokens =
+    hour === undefined
+      ? u.cache_creation_input_tokens * (ttlMinutes >= 60 ? 2 : 1.25)
+      : hour * 2 + (u.cache_creation_input_tokens - hour) * 1.25;
 
   return {
     input: (u.input_tokens * price.input) / 1_000_000,
     output: (u.output_tokens * price.output) / 1_000_000,
     read: (u.cache_read_input_tokens * price.read) / 1_000_000,
-    write: (u.cache_creation_input_tokens * write) / 1_000_000,
+    write: (writeTokens * price.input) / 1_000_000,
   };
 };
+
+/**
+ * The cache TTL a request's writes show: 60 min when it wrote for an hour, 5 min when it
+ * wrote for five minutes only, otherwise (nothing written, no split reported) `prevMinutes`.
+ */
+export const ttlFromUsage = (u: StepUsage, prevMinutes: number) =>
+  (u.ephemeral_1h_input_tokens ?? 0) > 0
+    ? 60
+    : (u.ephemeral_5m_input_tokens ?? 0) > 0
+      ? 5
+      : prevMinutes;
 
 /** Estimated cost of one request in USD; `null` for a model not in the price list. */
 export const stepCost = (model: string, u: StepUsage, ttlMinutes: number) => {
@@ -551,7 +571,8 @@ export const moneyLine = (
     ? {
         label: "month",
         spent: account?.isEnabled === true ? account.used : localSpent,
-        limit: account?.limit ?? budget,
+        // The limit is the account's only with its spend, so both are in one currency.
+        limit: account?.isEnabled === true ? (account.limit ?? budget) : budget,
         balance: account?.balance ?? null,
         isOff: false,
         // Without the account's own figures the amounts are the local estimate in dollars.

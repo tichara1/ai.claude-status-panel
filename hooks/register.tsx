@@ -48,6 +48,7 @@ import {
   addCostParts,
   stepCost,
   stepCostParts,
+  ttlFromUsage,
 } from "./format";
 
 const snapAtom = atom(
@@ -70,6 +71,11 @@ const cacheAtAtom = atom(
   0,
 );
 const nowAtom = atom({ plugin: "status-panel", key: "now" } as const, 0);
+/** `now` to the minute: the settings pane shows only minutes, so it redraws once a minute. */
+const minuteAtom = atom(
+  { plugin: "status-panel", key: "minute" } as const,
+  0,
+);
 const missAtom = atom(
   { plugin: "status-panel", key: "miss" } as const,
   null as Miss,
@@ -197,7 +203,8 @@ const costPartsAtom = atom(
  * With keep-alive on, sends one tiny request over the session's own transcript shortly before
  * the cache expires, so the API reads the prefix from the cache and its TTL starts again.
  * Not once the cache expired: the request would write the whole context again.
- * A failed request switches keep-alive off.
+ * A failed request switches keep-alive off, and so does an answer that touched no cache: the
+ * cache time would not move and the next tick would send another request at once.
  */
 async function keepCacheAlive(
   $: EngineInterface,
@@ -216,18 +223,20 @@ async function keepCacheAlive(
     usage === null
       ? 0
       : (stepCost(await read($, modelAtom), usage, ttlMinutes) ?? 0);
+  const isCached =
+    r.isAnswered &&
+    r.usage.cache_read_input_tokens + r.usage.cache_creation_input_tokens > 0;
   await update($, keepAliveAtom, (k) => ({
     ...k,
-    isOn: r.isAnswered && k.isOn,
+    isOn: isCached && k.isOn,
     pings: k.pings + 1,
     usd: k.usd + cost,
   }));
   if (!r.isAnswered) {
     $.ui.toast(`keep-alive off: ${r.reason}`);
-  } else if (
-    r.usage.cache_read_input_tokens + r.usage.cache_creation_input_tokens >
-    0
-  ) {
+  } else if (!isCached) {
+    $.ui.toast("keep-alive off: fork reported no cache");
+  } else {
     const doneAt = await $.clock.now();
     await update($, cacheAtAtom, () => doneAt);
   }
@@ -342,12 +351,24 @@ const agentColorsAtom = atom(
   {} as Record<string, string>,
 );
 
+/** The user's home folder: `USERPROFILE` on Windows, `HOME` elsewhere; `undefined` when neither is set. */
+async function homeDir($: EngineInterface) {
+  return (await $.env.get("USERPROFILE")) ?? (await $.env.get("HOME"));
+}
+
+/** The user's Claude folder: `CLAUDE_CONFIG_DIR`, else ~/.claude; `undefined` without a home. */
+async function userClaudeDir($: EngineInterface) {
+  const home = await homeDir($);
+
+  return (
+    (await $.env.get("CLAUDE_CONFIG_DIR")) ??
+    (home === undefined ? undefined : `${home}/.claude`)
+  );
+}
+
 /** Reads the colors of the agent definitions in ~/.claude/agents and the project's .claude/agents. */
 async function refreshAgentColors($: EngineInterface) {
-  const configDir = await $.env.get("CLAUDE_CONFIG_DIR");
-  const home = (await $.env.get("USERPROFILE")) ?? (await $.env.get("HOME"));
-  const userDir =
-    configDir ?? (home === undefined ? undefined : `${home}/.claude`);
+  const userDir = await userClaudeDir($);
   const cwd = await $.session.cwd();
   const dirs = [
     ...(userDir === undefined ? [] : [`${userDir}/agents`]),
@@ -540,8 +561,7 @@ async function refreshContextFiles(
   files: readonly MemFile[],
 ) {
   const details: Record<string, FileDetail> = {};
-  const homeDir =
-    (await $.env.get("USERPROFILE")) ?? (await $.env.get("HOME")) ?? "";
+  const home = (await homeDir($)) ?? "";
   for (const f of files) {
     const text = await $.fs.read(f.path).catch(() => null);
     const stat = await $.fs.stat(f.path).catch(() => null);
@@ -549,7 +569,7 @@ async function refreshContextFiles(
       lines: typeof text === "string" ? text.split(/\r?\n/).length : 0,
       mtimeMs: stat?.mtimeMs ?? 0,
       // The files it pulls in with `@path`: the pane shows them under it.
-      imports: typeof text === "string" ? importsOf(text, f.path, homeDir) : [],
+      imports: typeof text === "string" ? importsOf(text, f.path, home) : [],
     };
   }
   await update($, fileDetailsAtom, () => details);
@@ -566,15 +586,16 @@ async function refreshContextFiles(
     enabled.push([scope, settings?.enabledPlugins]);
   }
   await update($, hooksAtom, () => hooks);
-  const configDir = await $.env.get("CLAUDE_CONFIG_DIR");
-  const home = (await $.env.get("USERPROFILE")) ?? (await $.env.get("HOME"));
-  const userDir =
-    configDir ?? (home === undefined ? undefined : `${home}/.claude`);
+  const userDir = await userClaudeDir($);
   const cwd = await $.session.cwd();
   // Mods: the installed plugins that bring a hooks module, in the order the settings load.
-  const installed = await $.fs
-    .read(`${userDir ?? "~/.claude"}/plugins/installed_plugins.json`)
-    .catch(() => null);
+  // Without a known user folder there is nothing to read: no plugins are listed.
+  const installed =
+    userDir === undefined
+      ? null
+      : await $.fs
+          .read(`${userDir}/plugins/installed_plugins.json`)
+          .catch(() => null);
   const mods: ModRow[] = [];
   for (const row of pluginRows(
     typeof installed === "string" ? installed : null,
@@ -597,10 +618,7 @@ async function refreshContextFiles(
 }
 
 async function refreshPlan($: EngineInterface) {
-  const dir =
-    (await $.env.get("CLAUDE_CONFIG_DIR")) ??
-    (await $.env.get("USERPROFILE")) ??
-    (await $.env.get("HOME"));
+  const dir = (await $.env.get("CLAUDE_CONFIG_DIR")) ?? (await homeDir($));
   if (dir === undefined) return;
   // A missing file just means we do not show the subscription.
   const text = await $.fs.read(`${dir}/.claude.json`).catch(() => null);
@@ -642,6 +660,20 @@ async function refreshAccount($: EngineInterface) {
 }
 
 /**
+ * The month key and session start this process last wrote under, the session's cost when that
+ * key began (only the cost since then belongs to it) and the last cost seen. A new month or
+ * another organization starts a new base, so what an earlier key already holds is not counted
+ * again. A new session start (/clear) keeps the old cost as the base while the cost goes on
+ * growing from it; a cost that started over from zero needs none.
+ */
+let spendBase: {
+  key: string;
+  startedAt: number;
+  usd: number;
+  lastUsd: number;
+} | null = null;
+
+/**
  * Writes this session's cost into the organization's monthly total in `$.store` and reflects
  * the total in state. Only an Enterprise seat pays for every request, so only it is counted.
  */
@@ -653,8 +685,17 @@ async function refreshSpend(
   const billing = await read($, billingAtom);
   if (!billing.isUsageBased) return;
   const key = monthKey(await $.clock.now(), billing.orgId);
+  if (spendBase === null) {
+    spendBase = { key, startedAt, usd: 0, lastUsd: usd };
+  } else if (spendBase.startedAt !== startedAt) {
+    const base = usd >= spendBase.lastUsd ? spendBase.lastUsd : 0;
+    spendBase = { key, startedAt, usd: base, lastUsd: usd };
+  } else if (spendBase.key !== key) {
+    spendBase = { ...spendBase, key, usd };
+  }
+  spendBase.lastUsd = usd;
   const stored = (await $.store.get(key)) as Record<string, number> | undefined;
-  const sessions = { ...stored, [String(startedAt)]: usd };
+  const sessions = { ...stored, [String(startedAt)]: usd - spendBase.usd };
   await $.store.set(key, sessions);
   const spent = Object.values(sessions).reduce((sum, v) => sum + v, 0);
   await update($, spentAtom, () => spent);
@@ -678,8 +719,9 @@ async function refresh($: EngineInterface) {
 }
 
 export const register: Register = (on, options) => {
-  const ttlMinutes = Number(options.ttlMinutes ?? "60");
-  const ttlMs = ttlMinutes * 60_000;
+  /** The option until a main-thread request shows the TTL its cache writes have. */
+  let ttlMinutes = Number(options.ttlMinutes ?? "60");
+  let ttlMs = ttlMinutes * 60_000;
   const budget = Number(options.budgetUsd ?? "250");
   let prevTotal = 0;
   let prevModel = "";
@@ -693,7 +735,8 @@ export const register: Register = (on, options) => {
   const runningAgents = new Set<string>();
 
   on("turn.start", ($, e, next) => {
-    isWorking = true;
+    // Only the main thread's turn: a subagent's turn.complete never clears it.
+    if (e.agentId === undefined) isWorking = true;
 
     return next(e);
   });
@@ -701,13 +744,7 @@ export const register: Register = (on, options) => {
   on("session.start", async ($, e, next) => {
     const startedAt = await $.clock.now();
     await update($, nowAtom, () => startedAt);
-    // The plan decides whether this session's cost counts toward the month.
-    await refreshPlan($);
-    await refresh($);
-    await refreshRepo($);
-    await refreshContext($);
-    await refreshAccount($);
-    await refreshAgentColors($);
+    await update($, minuteAtom, () => startedAt);
     $.clock.every(250, async () => {
       // The animation (Clawd, asterisks of running subagents) runs while anyone is working.
       if (isWorking || runningAgents.size > 0) {
@@ -717,6 +754,12 @@ export const register: Register = (on, options) => {
     $.clock.every(1000, async () => {
       const tickAt = await $.clock.now();
       await update($, nowAtom, () => tickAt);
+      if (
+        Math.floor(tickAt / 60_000) !==
+        Math.floor((await read($, minuteAtom)) / 60_000)
+      ) {
+        await update($, minuteAtom, () => tickAt);
+      }
       ticks += 1;
       if (ticks % 15 === 0) await refresh($);
       if (ticks % 30 === 0) {
@@ -735,6 +778,56 @@ export const register: Register = (on, options) => {
         }
       }
     });
+    // The first figures load in the background: the session starts without waiting on
+    // git, gh or the network. Until they arrive the band stays hidden (no snapshot yet).
+    void (async () => {
+      // The plan decides whether this session's cost counts toward the month.
+      await refreshPlan($);
+      await refresh($);
+      await refreshRepo($);
+      await refreshContext($);
+      await refreshAccount($);
+      await refreshAgentColors($);
+    })().catch(() => {});
+
+    return next(e);
+  });
+
+  on("session.end", async ($, e, next) => {
+    // After /clear or a resume the process goes on with another conversation, and no
+    // session.start fires: what was counted for the old one starts again from nothing.
+    // Account, plan and the month's spend stay; keep-alive stays on or off as chosen.
+    if (e.reason === "clear" || e.reason === "resume") {
+      prevTotal = 0;
+      prevModel = "";
+      prevEffort = undefined;
+      isCompacted = false;
+      isWorking = false;
+      runningAgents.clear();
+      await update($, cacheAtAtom, () => 0);
+      await update($, missAtom, () => null);
+      await update($, tallyAtom, () => ({
+        input: 0,
+        output: 0,
+        read: 0,
+        write: 0,
+        lastHit: null,
+        turns: 0,
+      }));
+      await update($, costPartsAtom, () => ({
+        input: 0,
+        output: 0,
+        read: 0,
+        write: 0,
+      }));
+      await update($, agentsAtom, () => []);
+      await update($, agentUsageAtom, () => ({}));
+      await update($, spawnedAgentsAtom, () => 0);
+      await update($, expandedAgentsAtom, () => []);
+      await update($, callsAtom, () => ({}));
+      await update($, skillCallsAtom, () => ({}));
+      await update($, keepAliveAtom, (k) => ({ ...k, pings: 0, usd: 0 }));
+    }
 
     return next(e);
   });
@@ -762,8 +855,11 @@ export const register: Register = (on, options) => {
         };
       });
     }
-    await refreshRepo($);
-    await refreshContext($);
+    // A subagent's turn leaves it to the 30 s tick: many run at once.
+    if (agentId === undefined) {
+      await refreshRepo($);
+      await refreshContext($);
+    }
     const r = await next(e);
     // A subagent's last answer is its response; the session pane shows it under its request.
     if (agentId !== undefined && r.text !== "") {
@@ -800,9 +896,10 @@ export const register: Register = (on, options) => {
 
   on("agent.spawn", async ($, e, next) => {
     const startedAt = await $.clock.now();
-    // An agent defined or recoloured since the session started gets its colour too.
-    await refreshAgentColors($);
     const r = await next(e);
+    // An agent defined or recoloured since the session started gets its colour too; the
+    // pane looks the colour up when it draws, so it may arrive after the spawn.
+    await refreshAgentColors($);
     const id = r.agentId;
     if (id !== undefined) {
       const info = {
@@ -885,6 +982,9 @@ export const register: Register = (on, options) => {
         prevTotal = total;
         prevModel = e.model;
         prevEffort = e.effort;
+        // The TTL the cache was written with, for the countdown and keep-alive.
+        ttlMinutes = ttlFromUsage(u, ttlMinutes);
+        ttlMs = ttlMinutes * 60_000;
         await update($, effortAtom, () => effortShort(e.effort));
         if (u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) {
           const doneAt = await $.clock.now();
@@ -947,7 +1047,7 @@ export const register: Register = (on, options) => {
     renderMemory($.ui.resolve(e), {
       columns: e.props.bodyColumns,
       cwd: (await read($, repoAtom)).cwd,
-      now: await read($, nowAtom),
+      now: await read($, minuteAtom),
       files: await read($, memAtom),
       details: await read($, fileDetailsAtom),
       hooks: await read($, hooksAtom),
